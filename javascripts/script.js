@@ -1,490 +1,310 @@
 'use strict';
 
-const $ = (selector) => document.querySelector(selector);
-const wavePaths = {
-  sine: 'M7 31 C20 3 30 3 45 28 S68 54 84 24',
-  triangle: 'M7 43 L42 8 L77 43',
-  sawtooth: 'M7 43 L74 9 L74 42',
-  square: 'M7 40 H20 V9 H52 V40 H85 V9'
-};
-const waveLabels = { sine: 'SINE', triangle: 'TRIANGLE', sawtooth: 'SAW', square: 'SQUARE' };
-const noteNames = ['C', 'D', 'E♭', 'G'];
-const semitones = [0, 2, 3, 7];
-const voices = [
-  { wave: 'sawtooth', notes: [true, true, true, true], volume: 78, pan: -0.24 },
-  { wave: 'square', notes: [true, true, true, true], volume: 56, pan: 0.3 }
+// Lacuna: two independent instruments represented by one evolving volume.
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const $ = selector => document.querySelector(selector);
+const $$ = selector => [...document.querySelectorAll(selector)];
+const midi = note => 440 * 2 ** ((note - 69) / 12);
+const defaults = [
+  {wave:'triangle', level:.72, pan:-.22, tone:.38, density:.62, warmth:.32, motion:.2, echo:.27, fog:.36, muted:false},
+  {wave:'sine', level:.68, pan:.28, tone:.49, density:.55, warmth:.18, motion:.43, echo:.42, fog:.65, muted:false}
 ];
-const patterns = [[1, 0, 0, 1, 1, 0, 0, 1], [0, 0, 1, 0, 0, 0, 1, 0], [1, 1, 0, 1, 1, 1, 1, 1]];
-const drumNames = ['KICK', 'SNARE', 'HAT'];
-let engine, running = false, starting = false, timer, nextTime = 0, stepIndex = 0, frame;
-let visualQueue = [], currentStep = -1;
+const state = {
+  voices:defaults.map(v=>({...v})), selected:0, drum:'kick', drumsMuted:false, bpm:76, master:.58,
+  running:false, pending:false, moving:!matchMedia('(prefers-reduced-motion: reduce)').matches,
+  patterns:{kick:[1,0,0,0,0,0,1,0,0,1,0,0,0,0,1,0],snare:[0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0],hat:[1,0,1,0,1,0,1,1,1,0,1,0,1,0,1,0]}
+};
 
-$('#voices').innerHTML = voices.map((voice, index) => `
-  <section class="voice" aria-labelledby="voice-${index}-title">
-    <h2 id="voice-${index}-title">VOICE 0${index + 1}${index === 0 ? ' · ORGAN' : ''}</h2>
-    <div class="waveforms">${Object.entries(wavePaths).map(([wave, path]) => `
-      <button class="wave" data-voice="${index}" data-wave="${wave}" aria-label="Voice ${index + 1}: ${waveLabels[wave]}" aria-pressed="${wave === voice.wave}">
-        <svg viewBox="0 0 92 54" aria-hidden="true"><path d="${path}"/></svg><span>${waveLabels[wave]}</span>
-      </button>`).join('')}</div>
-    <div class="notes">${noteNames.map((note, n) => `
-      <button class="note" data-voice="${index}" data-note="${n}" aria-label="Voice ${index + 1}: нота ${note}, включить или выключить в рисунке" aria-pressed="true">${note}</button>`).join('')}</div>
-    <div class="channel-controls">
-      <label>VOLUME <input type="range" data-voice="${index}" data-param="volume" min="0" max="100" value="${voice.volume}" aria-label="Voice ${index + 1}: громкость"></label>
-      <label>PAN (L/R) <input type="range" data-voice="${index}" data-param="pan" min="-100" max="100" value="${voice.pan * 100}" aria-label="Voice ${index + 1}: панорама"></label>
-    </div>
-  </section>`).join('');
-$('#drum-grid').innerHTML = drumNames.map((name, row) => `
-  <div class="drum-row ${name.toLowerCase()}">
-    <button class="drum-name" data-drum="${row}" aria-label="Прослушать ${name}">${name}</button>
-    ${patterns[row].map((on, step) => `<button class="step" data-row="${row}" data-step="${step}" aria-label="${name}, шаг ${step + 1}" aria-pressed="${Boolean(on)}"></button>`).join('')}
-  </div>`).join('');
-
-function paintRange(input) {
-  const fill = (Number(input.value) - Number(input.min)) / (Number(input.max) - Number(input.min)) * 100;
-  input.style.setProperty('--fill', `${fill}%`);
-  input.setAttribute('aria-valuetext', input.dataset.param === 'pan' ? `${Math.abs(Number(input.value))}% ${Number(input.value) < 0 ? 'left' : 'right'}` : `${input.value}%`);
+function softCurve(amount) {
+  const curve = new Float32Array(4096), k = 1 + amount * 3.5;
+  for(let i=0;i<curve.length;i++){const x=i*2/(curve.length-1)-1;curve[i]=Math.tanh(x*k)/Math.tanh(k);}
+  return curve;
 }
-document.querySelectorAll('input[type=range]').forEach(paintRange);
+function impulse(ctx) {
+  const length=Math.floor(ctx.sampleRate*4.8), buffer=ctx.createBuffer(2,length,ctx.sampleRate);
+  let seed=8127;
+  const random=()=>{seed=(Math.imul(seed,1664525)+1013904223)|0;return (seed>>>0)/4294967296*2-1;};
+  for(let channel=0;channel<2;channel++){
+    const data=buffer.getChannelData(channel);let memory=0;
+    for(let i=0;i<length;i++){memory=memory*.58+random()*.42;data[i]=memory*Math.pow(1-i/length,3.8)*.55;}
+  }
+  return buffer;
+}
 
-class AudioEngine {
-  constructor() {
-    const AudioContext = window.AudioContext || window.webkitAudioContext;
-    if (!AudioContext) throw new Error('В этом браузере нет Web Audio. Открой инструмент в современном браузере.');
-    this.ctx = new AudioContext();
-    const c = this.ctx;
-    this.sources = new Set();
-    this.voiceSources = [[], []];
-    this.mix = c.createGain();
-    this.mix.gain.value = .6;
-    this.channels = voices.map((voice) => {
-      const gain = c.createGain(), pan = c.createStereoPanner();
-      gain.gain.value = voice.volume / 100;
-      pan.pan.value = voice.pan;
-      gain.connect(pan).connect(this.mix);
-      return { gain, pan };
-    });
-    this.drumGain = c.createGain();
-    this.drumGain.gain.value = .85;
-    this.drumPan = c.createStereoPanner();
-    this.drumGain.connect(this.drumPan).connect(this.mix);
-    this.driveInput = c.createGain();
-    this.shaper = c.createWaveShaper();
-    this.shaper.oversample = '4x';
-    this.driveOutput = c.createGain();
-    this.filter = c.createBiquadFilter();
-    this.filter.type = 'lowpass';
-    this.filter.Q.value = .6;
-    this.mix.connect(this.driveInput).connect(this.shaper).connect(this.driveOutput).connect(this.filter);
-    this.outputBus = c.createGain();
-    this.filter.connect(this.outputBus);
-    this.haloVolume = c.createGain();
-    this.haloPan = c.createStereoPanner();
-    this.haloVolume.gain.value = voices[1].volume / 100;
-    this.haloPan.pan.value = voices[1].pan;
-    this.haloVolume.connect(this.haloPan).connect(this.outputBus);
-    this.organVolume = c.createGain();
-    this.organPan = c.createStereoPanner();
-    this.organVolume.gain.value = voices[0].volume / 100;
-    this.organPan.pan.value = voices[0].pan;
-    this.organVolume.connect(this.organPan).connect(this.outputBus);
-    const organReal = new Float32Array(17), organImag = new Float32Array(17);
-    // Pipe registrations: 16', 8', mutation ranks, 4' and 2'.
-    for (const [harmonic, level] of [[1, .42], [2, .9], [3, .13], [4, .48], [6, .24], [8, .1], [12, .06], [16, .025]]) {
-      organImag[harmonic] = level;
-    }
-    this.organWave = c.createPeriodicWave(organReal, organImag);
-    this.delay = c.createDelay(2);
-    this.feedback = c.createGain();
-    this.feedback.gain.value = .46;
-    this.delayTone = c.createBiquadFilter();
-    this.delayTone.type = 'lowpass';
-    this.delayTone.frequency.value = 3800;
-    this.delayWet = c.createGain();
-    this.filter.connect(this.delay).connect(this.delayTone);
-    this.delayTone.connect(this.feedback).connect(this.delay);
-    this.delayTone.connect(this.delayWet).connect(this.outputBus);
-    this.reverb = c.createConvolver();
-    this.reverbWet = c.createGain();
-    const impulse = c.createBuffer(2, c.sampleRate * 4.8, c.sampleRate);
-    for (let channel = 0; channel < 2; channel++) {
-      const data = impulse.getChannelData(channel);
-      for (let i = 0; i < data.length; i++) data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / data.length, 2.6);
-    }
-    this.reverb.buffer = impulse;
-    this.outputBus.connect(this.reverb).connect(this.reverbWet);
-    this.master = c.createGain();
-    this.outputBus.connect(this.master);
-    this.reverbWet.connect(this.master);
-    this.limiter = c.createDynamicsCompressor();
-    this.limiter.threshold.value = -9;
-    this.limiter.knee.value = 8;
-    this.limiter.ratio.value = 12;
-    this.limiter.attack.value = .003;
-    this.limiter.release.value = .18;
-    this.outputCeiling = c.createWaveShaper();
-    const ceiling = new Float32Array(4096);
-    for (let i = 0; i < ceiling.length; i++) {
-      const x = i * 2 / (ceiling.length - 1) - 1;
-      ceiling[i] = .88 * Math.tanh(x / .88);
-    }
-    this.outputCeiling.curve = ceiling;
-    this.outputCeiling.oversample = '4x';
-    this.master.connect(this.limiter).connect(this.outputCeiling).connect(c.destination);
-    this.noise = c.createBuffer(1, c.sampleRate, c.sampleRate);
-    const noise = this.noise.getChannelData(0);
-    for (let i = 0; i < noise.length; i++) noise[i] = Math.random() * 2 - 1;
-    this.updateEffects();
+class VoiceChannel {
+  constructor(ctx,destination,buffer,config) {
+    this.ctx=ctx;this.config=config;
+    this.input=ctx.createGain();
+    this.drive=ctx.createWaveShaper();this.drive.oversample='2x';
+    this.filter=ctx.createBiquadFilter();this.filter.type='lowpass';this.filter.Q.value=.55;
+    this.chorus=ctx.createDelay(.1);this.chorus.delayTime.value=.019;
+    this.chorusWet=ctx.createGain();this.sum=ctx.createGain();
+    this.lfo=ctx.createOscillator();this.lfo.frequency.value=.23;
+    this.depth=ctx.createGain();this.depth.gain.value=.0018;
+    this.lfo.connect(this.depth).connect(this.chorus.delayTime);this.lfo.start();
+    this.delay=ctx.createDelay(2);this.delay.delayTime.value=60/state.bpm*.75;
+    this.feedback=ctx.createGain();this.echoTone=ctx.createBiquadFilter();this.echoTone.type='lowpass';this.echoTone.frequency.value=1900;
+    this.echoWet=ctx.createGain();this.reverb=ctx.createConvolver();this.reverb.buffer=buffer;
+    this.reverbWet=ctx.createGain();this.output=ctx.createGain();this.pan=ctx.createStereoPanner();
+    this.input.connect(this.drive).connect(this.filter);
+    this.filter.connect(this.sum);this.filter.connect(this.chorus).connect(this.chorusWet).connect(this.sum);
+    this.sum.connect(this.output);
+    this.sum.connect(this.delay).connect(this.echoTone);this.echoTone.connect(this.feedback).connect(this.delay);this.echoTone.connect(this.echoWet).connect(this.output);
+    this.sum.connect(this.reverb).connect(this.reverbWet).connect(this.output);
+    this.output.connect(this.pan).connect(destination);
+    this.update(config,true);
   }
-  smooth(param, value) { param.setTargetAtTime(value, this.ctx.currentTime, .025); }
-  updateEffects() {
-    const amount = Number($('#distortion').value) / 100;
-    const curve = new Float32Array(8192), drive = 1 + amount * amount * 64;
-    const resolution = Math.pow(2, 12 - amount * 8);
-    for (let i = 0; i < curve.length; i++) {
-      const x = i * 2 / (curve.length - 1) - 1;
-      const crushed = Math.round(x * resolution) / resolution;
-      const saturated = Math.tanh(crushed * drive) / Math.tanh(drive);
-      const clipped = Math.max(-1, Math.min(1, crushed * drive));
-      curve[i] = amount === 0 ? x : x * (1 - amount) + (saturated * .35 + clipped * .65) * amount;
-    }
-    this.shaper.curve = curve;
-    this.smooth(this.driveInput.gain, 1 + amount * 2.5);
-    this.smooth(this.driveOutput.gain, 1 / (1 + amount * 2.3));
-    this.smooth(this.filter.frequency, 180 * Math.pow(100, Number($('#filter').value) / 100));
-    this.smooth(this.delayWet.gain, Number($('#delay').value) / 100 * .65);
-    this.smooth(this.reverbWet.gain, Number($('#reverb').value) / 100 * 1.25);
-    this.smooth(this.master.gain, Number($('#master').value) / 100 * .8);
-    this.smooth(this.delay.delayTime, 60 / tempo() * .75);
+  update(config,immediate=false) {
+    this.config=config;const t=this.ctx.currentTime, smooth=(param,val)=>immediate?param.setValueAtTime(val,t):param.setTargetAtTime(val,t,.04);
+    smooth(this.filter.frequency,160*Math.pow(42,config.tone));
+    smooth(this.output.gain,config.muted?0:config.level*.7);
+    smooth(this.pan.pan,config.pan);smooth(this.chorusWet.gain,config.motion*.4);
+    smooth(this.depth.gain,.0002+config.motion*.0035);smooth(this.lfo.frequency,.11+config.motion*.28);
+    smooth(this.echoWet.gain,config.echo*.45);smooth(this.feedback.gain,.1+config.echo*.36);
+    smooth(this.reverbWet.gain,config.fog*.82);
+    if(this.lastWarmth!==config.warmth){this.drive.curve=softCurve(config.warmth);this.lastWarmth=config.warmth;}
   }
-  track(source, end, nodes = []) {
-    this.sources.add(source);
-    source.addEventListener('ended', () => {
-      this.sources.delete(source);
-      source.disconnect();
-      nodes.forEach(node => node.disconnect());
-    }, { once: true });
-    source.stop(end);
+  tempo(bpm){this.delay.delayTime.setTargetAtTime(60/bpm*.75,this.ctx.currentTime,.12);}
+}
+
+class LacunaAudio {
+  constructor(ctx) {
+    this.ctx=ctx;this.active=new Set();this.queue=[];
+    this.master=ctx.createGain();this.master.gain.value=state.master*.68;
+    this.limiter=ctx.createDynamicsCompressor();this.limiter.threshold.value=-10;this.limiter.knee.value=9;this.limiter.ratio.value=5;this.limiter.attack.value=.008;this.limiter.release.value=.24;
+    this.highpass=ctx.createBiquadFilter();this.highpass.type='highpass';this.highpass.frequency.value=24;
+    this.analyser=ctx.createAnalyser();this.analyser.fftSize=256;this.meterData=new Uint8Array(128);
+    this.highpass.connect(this.master).connect(this.limiter).connect(this.analyser).connect(ctx.destination);
+    this.impulse=impulse(ctx);this.channels=state.voices.map(v=>new VoiceChannel(ctx,this.highpass,this.impulse,v));
+    this.drums=ctx.createGain();this.drums.gain.value=.56;this.drumTone=ctx.createBiquadFilter();this.drumTone.type='lowpass';this.drumTone.frequency.value=6200;
+    this.drumPan=ctx.createStereoPanner();this.drumPan.pan.value=-.035;
+    this.drumDrive=ctx.createWaveShaper();this.drumDrive.curve=softCurve(.12);this.drumDrive.oversample='2x';
+    this.drumRoom=ctx.createConvolver();this.drumRoom.buffer=this.impulse;this.drumRoomWet=ctx.createGain();this.drumRoomWet.gain.value=.12;
+    this.drums.connect(this.drumDrive).connect(this.drumTone).connect(this.drumPan).connect(this.highpass);this.drumTone.connect(this.drumRoom).connect(this.drumRoomWet).connect(this.highpass);
+    this.noise=ctx.createBuffer(1,ctx.sampleRate*2,ctx.sampleRate);const data=this.noise.getChannelData(0);let seed=92011;
+    for(let i=0;i<data.length;i++){seed=(Math.imul(seed,1664525)+1013904223)|0;data[i]=(seed>>>0)/2147483648-1;}
   }
-  note(index, note, time, duration) {
-    const c = this.ctx;
-    // Each channel remains monophonic, with a short release between notes.
-    for (const previous of this.voiceSources[index]) {
-      if (previous.end > time) {
-        previous.amp.gain.cancelScheduledValues(time);
-        previous.amp.gain.setTargetAtTime(0, time, .018);
-        previous.haloAmp?.gain.cancelScheduledValues(time);
-        previous.haloAmp?.gain.setTargetAtTime(0, time, .06);
-        previous.choirAmp?.gain.cancelScheduledValues(time);
-        previous.choirAmp?.gain.setTargetAtTime(0, time, .08);
-        previous.organAmp?.gain.cancelScheduledValues(time);
-        previous.organAmp?.gain.setTargetAtTime(0, time, .055);
-        previous.oscillators.forEach(osc => { try { osc.stop(time + .25); } catch {} });
-      }
-    }
-    this.voiceSources[index] = [];
-    const amp = c.createGain();
-    const midi = (index === 0 ? 36 : 60) + semitones[note];
-    const frequency = 440 * Math.pow(2, (midi - 69) / 12);
-    const peak = index === 0 ? .62 : .23;
-    const attack = index === 0 ? .006 : .012;
-    amp.gain.setValueAtTime(0, time);
-    amp.gain.linearRampToValueAtTime(peak, time + attack);
-    amp.gain.exponentialRampToValueAtTime(peak * .72, time + Math.max(attack + .01, duration * .65));
-    amp.gain.setTargetAtTime(.0001, time + duration, index === 0 ? .13 : .28);
-    const gate = c.createGain();
-    gate.gain.value = 1;
-    amp.connect(gate).connect(this.channels[index].gain);
-    const end = time + duration + (index === 0 ? .8 : 1.6);
-    const layers = index === 0
-      ? [{ ratio: 1, detune: -21, level: .48 }, { ratio: 1, detune: 18, level: .4 }, { ratio: .5, detune: 0, level: .48, type: 'sine' }]
-      : [{ ratio: 1, detune: -34, level: .4 }, { ratio: 1, detune: 31, level: .4 }, { ratio: 2.37, detune: 9, level: .28 }];
-    const oscillators = layers.map((layer, n) => {
-      const osc = c.createOscillator(), level = c.createGain();
-      osc.type = layer.type || voices[index].wave;
-      osc.frequency.setValueAtTime(frequency * layer.ratio * (index === 0 ? 1.08 : 1), time);
-      osc.frequency.exponentialRampToValueAtTime(frequency * layer.ratio, time + .045);
-      osc.detune.value = layer.detune;
-      level.gain.value = layer.level;
-      osc.connect(level).connect(amp);
-      osc.start(time);
-      this.track(osc, end, n === layers.length - 1 ? [level, amp, gate] : [level]);
-      return osc;
-    });
-    const dirt = Number($('#distortion').value) / 100;
-    if (dirt > 0) {
-      const modulator = c.createOscillator(), depth = c.createGain();
-      modulator.type = index === 0 ? 'sine' : 'triangle';
-      modulator.frequency.value = frequency * (index === 0 ? .5 : 1.414);
-      depth.gain.setValueAtTime(frequency * dirt * (index === 0 ? .65 : 1.1), time);
-      depth.gain.exponentialRampToValueAtTime(frequency * dirt * .24, time + duration);
-      modulator.connect(depth);
-      oscillators.slice(0, 2).forEach(osc => depth.connect(osc.frequency));
-      modulator.start(time); this.track(modulator, end, [depth]); oscillators.push(modulator);
-    }
-    let haloAmp, organAmp, choirAmp;
-    if (index === 0) {
-      organAmp = c.createGain();
-      organAmp.gain.setValueAtTime(0, time);
-      organAmp.gain.linearRampToValueAtTime(.52, time + .025);
-      organAmp.gain.setValueAtTime(.52, time + duration);
-      organAmp.gain.setTargetAtTime(.0001, time + duration + .035, .22);
-      organAmp.connect(this.organVolume);
-      const pipes = [-5, 5].map((detune, n) => {
-        const pipe = c.createOscillator(), level = c.createGain();
-        pipe.setPeriodicWave(this.organWave); pipe.frequency.value = frequency;
-        pipe.detune.value = detune; level.gain.value = .5;
-        pipe.connect(level).connect(organAmp); pipe.start(time);
-        this.track(pipe, end, n === 1 ? [level, organAmp] : [level]);
-        return pipe;
-      });
-      const tremulant = c.createOscillator(), tremulantDepth = c.createGain();
-      tremulant.frequency.value = 4.3; tremulantDepth.gain.value = 4;
-      tremulant.connect(tremulantDepth); pipes.forEach(pipe => tremulantDepth.connect(pipe.detune));
-      tremulant.start(time); this.track(tremulant, end, [tremulantDepth]);
-      oscillators.push(...pipes, tremulant);
-    }
-    if (index === 1) {
-      const lfo = c.createOscillator(), depth = c.createGain();
-      lfo.frequency.value = 6.7; depth.gain.value = 23;
-      lfo.connect(depth); oscillators.slice(0, 3).forEach(osc => depth.connect(osc.detune));
-      lfo.start(time); this.track(lfo, end, [depth]); oscillators.push(lfo);
-      const chopper = c.createOscillator(), chopDepth = c.createGain();
-      chopper.type = 'square'; chopper.frequency.value = tempo() / 60 * 8;
-      gate.gain.value = .68; chopDepth.gain.value = .3 * dirt;
-      chopper.connect(chopDepth).connect(gate.gain);
-      chopper.start(time); this.track(chopper, end, [chopDepth]); oscillators.push(chopper);
-      // A clean, airy component of VOICE 02 follows its volume and pan.
-      haloAmp = c.createGain();
-      haloAmp.gain.setValueAtTime(0, time);
-      haloAmp.gain.linearRampToValueAtTime(.28, time + .09);
-      haloAmp.gain.setTargetAtTime(.0001, time + duration + .12, .34);
-      haloAmp.connect(this.haloVolume);
-      const haloLayers = [
-        { ratio: 2, detune: -9, level: .5, type: 'sine' },
-        { ratio: 2, detune: 9, level: .5, type: 'sine' },
-        { ratio: 3, detune: -4, level: .22, type: 'sine' },
-        { ratio: 4, detune: 5, level: .1, type: 'triangle' }
-      ];
-      const haloOscillators = haloLayers.map((layer, n) => {
-        const osc = c.createOscillator(), level = c.createGain();
-        osc.type = layer.type; osc.frequency.value = frequency * layer.ratio;
-        osc.detune.value = layer.detune; level.gain.value = layer.level;
-        osc.connect(level).connect(haloAmp); osc.start(time);
-        this.track(osc, end, n === haloLayers.length - 1 ? [level, haloAmp] : [level]);
-        return osc;
-      });
-      const breath = c.createOscillator(), breathDepth = c.createGain();
-      breath.frequency.value = 3.7; breathDepth.gain.value = 6;
-      breath.connect(breathDepth); haloOscillators.forEach(osc => breathDepth.connect(osc.detune));
-      breath.start(time); this.track(breath, end, [breathDepth]);
-      oscillators.push(...haloOscillators, breath);
-      // Low choir stays clear of the distortion and follows VOICE 02.
-      choirAmp = c.createGain();
-      choirAmp.gain.setValueAtTime(0, time);
-      choirAmp.gain.linearRampToValueAtTime(.86, time + .11);
-      choirAmp.gain.setTargetAtTime(.0001, time + duration + .24, .48);
-      choirAmp.connect(this.haloVolume);
-      const choirLayers = [
-        { ratio: .5, detune: -17, level: .27 },
-        { ratio: .5, detune: -6, level: .27 },
-        { ratio: .5, detune: 7, level: .27 },
-        { ratio: .5, detune: 18, level: .27 },
-        { ratio: .25, detune: 3, level: .22 }
-      ];
-      const choirOscillators = choirLayers.map((layer, n) => {
-        const real = new Float32Array(25), imag = new Float32Array(25);
-        const pitch = frequency * layer.ratio;
-        for (let harmonic = 1; harmonic < imag.length; harmonic++) {
-          const hz = pitch * harmonic;
-          const vowel = 1.6 * Math.exp(-Math.pow((hz - 360) / 180, 2))
-            + .9 * Math.exp(-Math.pow((hz - 800) / 260, 2))
-            + .12 * Math.exp(-Math.pow((hz - 1800) / 400, 2));
-          imag[harmonic] = (.24 + vowel) * Math.exp(-hz / 1700) / Math.pow(harmonic, 1.05);
-        }
-        const osc = c.createOscillator(), level = c.createGain();
-        osc.setPeriodicWave(c.createPeriodicWave(real, imag));
-        osc.frequency.value = pitch; osc.detune.value = layer.detune;
-        level.gain.value = layer.level;
-        osc.connect(level).connect(choirAmp); osc.start(time + n * .002);
-        this.track(osc, end, n === choirLayers.length - 1 ? [level, choirAmp] : [level]);
-        return osc;
-      });
-      const choirVibrato = c.createOscillator(), choirDepth = c.createGain();
-      choirVibrato.frequency.value = 3.2; choirDepth.gain.value = 7;
-      choirVibrato.connect(choirDepth); choirOscillators.forEach(osc => choirDepth.connect(osc.detune));
-      choirVibrato.start(time); this.track(choirVibrato, end, [choirDepth]);
-      oscillators.push(...choirOscillators, choirVibrato);
-    }
-    this.voiceSources[index].push({ oscillators, amp, haloAmp, organAmp, choirAmp, end });
+  source(node,time,end) {
+    this.active.add(node);node.onended=()=>{this.active.delete(node);node.disconnect();};node.start(time);node.stop(end);return node;
   }
-  drum(row, time) {
-    const c = this.ctx, amp = c.createGain();
-    amp.connect(this.drumGain);
-    if (row === 0) {
-      const osc = c.createOscillator();
-      osc.frequency.setValueAtTime(185, time);
-      osc.frequency.exponentialRampToValueAtTime(34, time + .13);
-      amp.gain.setValueAtTime(1.25, time);
-      amp.gain.exponentialRampToValueAtTime(.001, time + .68);
-      osc.connect(amp); osc.start(time); this.track(osc, time + .7, [amp]);
-      const click = c.createOscillator(), clickAmp = c.createGain();
-      click.type = 'square'; click.frequency.setValueAtTime(1400, time);
-      click.frequency.exponentialRampToValueAtTime(90, time + .025);
-      clickAmp.gain.setValueAtTime(.18, time); clickAmp.gain.exponentialRampToValueAtTime(.001, time + .035);
-      click.connect(clickAmp).connect(this.drumGain); click.start(time); this.track(click, time + .04, [clickAmp]);
-    } else {
-      const noise = c.createBufferSource(), filter = c.createBiquadFilter();
-      noise.buffer = this.noise;
-      filter.type = 'highpass';
-      filter.frequency.value = row === 1 ? 1050 : 6200;
-      filter.Q.value = .7;
-      const length = row === 1 ? .34 : .09;
-      amp.gain.setValueAtTime(row === 1 ? 1.05 : .33, time);
-      amp.gain.exponentialRampToValueAtTime(.001, time + length);
-      noise.connect(filter).connect(amp); noise.start(time);
-      this.track(noise, time + length + .01, [filter, amp]);
-      if (row === 1) {
-        const osc = c.createOscillator(), body = c.createGain();
-        osc.type = 'square'; osc.frequency.setValueAtTime(245, time);
-        osc.frequency.exponentialRampToValueAtTime(155, time + .12);
-        body.gain.setValueAtTime(.32, time); body.gain.exponentialRampToValueAtTime(.001, time + .18);
-        osc.connect(body).connect(this.drumGain); osc.start(time); this.track(osc, time + .2, [body]);
+  oscillator(type,hz,time,end,target,detune=0) {
+    const o=this.ctx.createOscillator();o.type=type;o.frequency.value=hz;o.detune.value=detune;o.connect(target);this.source(o,time,end);return o;
+  }
+  bass(note,time,duration) {
+    const c=state.voices[0],env=this.ctx.createGain(),amp=.32*(.45+c.density*.75),end=time+duration;
+    env.gain.setValueAtTime(0,time);env.gain.linearRampToValueAtTime(amp,time+.032);env.gain.exponentialRampToValueAtTime(amp*.64,time+.15);env.gain.setTargetAtTime(.0001,time+duration*.64,.075);env.connect(this.channels[0].input);
+    this.oscillator(c.wave,midi(note),time,end,env,-2);
+    const sub=this.ctx.createGain();sub.gain.value=.4;sub.connect(env);this.oscillator('sine',midi(note-12),time,end,sub);
+    const overtone=this.ctx.createGain();overtone.gain.value=.11; overtone.connect(env);this.oscillator('sine',midi(note+12),time,end,overtone,3);
+  }
+  trace(note,time,duration,velocity=1) {
+    const c=state.voices[1],env=this.ctx.createGain(),amp=.12*velocity*(.4+c.density*.75),end=time+duration;
+    const attack=Math.min(.15,duration*.15);
+    env.gain.setValueAtTime(0,time);env.gain.linearRampToValueAtTime(amp,time+attack);env.gain.exponentialRampToValueAtTime(amp*.35,time+duration*.4);env.gain.exponentialRampToValueAtTime(.0001,end);env.connect(this.channels[1].input);
+    for(const detune of [-7,6])this.oscillator(c.wave,midi(note),time,end,env,detune);
+    const bell=this.ctx.createGain();bell.gain.setValueAtTime(.22,time);bell.gain.exponentialRampToValueAtTime(.001,time+Math.min(1.7,duration));bell.connect(env);
+    this.oscillator('sine',midi(note)*2.002,time,end,bell);
+  }
+  chord(notes,time,duration){notes.forEach((note,i)=>this.trace(note,time+i*.026,duration,.31));}
+  hit(kind,time,velocity=1) {
+    if(state.drumsMuted)return;
+    const env=this.ctx.createGain();env.connect(this.drums);
+    if(kind==='kick'){
+      env.gain.setValueAtTime(0,time);env.gain.linearRampToValueAtTime(.78*velocity,time+.004);env.gain.exponentialRampToValueAtTime(.0001,time+.48);
+      const osc=this.oscillator('sine',118,time,time+.5,env);osc.frequency.exponentialRampToValueAtTime(45,time+.13);osc.frequency.exponentialRampToValueAtTime(38,time+.45);
+    }else{
+      const noise=this.ctx.createBufferSource();noise.buffer=this.noise;
+      const filter=this.ctx.createBiquadFilter();filter.type=kind==='hat'?'highpass':'bandpass';filter.frequency.value=kind==='hat'?5900:1650;filter.Q.value=kind==='hat'?.5:.7;
+      noise.connect(filter).connect(env);const duration=kind==='hat'?.065:.19;
+      env.gain.setValueAtTime(0,time);env.gain.linearRampToValueAtTime((kind==='hat'?.065:.29)*velocity,time+.003);env.gain.exponentialRampToValueAtTime(.0001,time+duration);this.source(noise,time,time+duration+.01);
+      if(kind==='snare'){
+        const body=this.ctx.createGain();body.gain.setValueAtTime(.19*velocity,time);body.gain.exponentialRampToValueAtTime(.0001,time+.12);body.connect(this.drums);this.oscillator('triangle',174,time,time+.13,body);
       }
     }
   }
-  stopSources() {
-    for (const source of this.sources) { try { source.stop(this.ctx.currentTime); } catch {} }
-    this.voiceSources = [[], []];
+  schedule(step,time) {
+    const beat=60/state.bpm, local=step%16, bar=Math.floor(step/16)%4;
+    const roots=[38,34,41,36], chords=[[62,65,69,76],[58,62,65,69],[60,64,69,72],[60,62,67,74]];
+    for(const kind of ['kick','snare','hat'])if(state.patterns[kind][local])this.hit(kind,time+(kind==='snare'?.012:0),kind==='hat'?(local%4===0?.8:.48):1);
+    if([0,6,10].includes(local))this.bass(roots[bar]+(local===10?7:0),time,beat*(local===0?1.9:.95));
+    if(local===0)this.chord(chords[bar],time+.035,beat*5.2);
+    const melodies=[[76,null,72,69],[69,72,null,65],[76,null,72,69],[74,67,69,null]], index=[3,7,11,14].indexOf(local);
+    if(index>=0&&melodies[bar][index]!==null)this.trace(melodies[bar][index],time,beat*(index===3?1.6:2.6),.82);
+    this.queue.push({step:local,time});
   }
+  start(){for(const c of this.channels){c.input.gain.cancelScheduledValues(this.ctx.currentTime);c.input.gain.setTargetAtTime(1,this.ctx.currentTime,.01);}this.drums.gain.setTargetAtTime(state.drumsMuted?0:.56,this.ctx.currentTime,.01);this.nextStep=0;this.nextTime=this.ctx.currentTime+.06;this.queue=[];this.tick();this.timer=setInterval(()=>this.tick(),25);}
+  tick(){while(this.nextTime<this.ctx.currentTime+.13){this.schedule(this.nextStep,this.nextTime);const swing=this.nextStep%2===0?1.075:.925;this.nextTime+=60/state.bpm/4*swing;this.nextStep++;}}
+  stop(){clearInterval(this.timer);this.timer=null;this.queue=[];for(const c of this.channels)c.input.gain.setTargetAtTime(0,this.ctx.currentTime,.009);this.drums.gain.setTargetAtTime(0,this.ctx.currentTime,.009);for(const source of this.active){try{source.stop(this.ctx.currentTime+.08);}catch{}}}
+  update(index){this.channels[index].update(state.voices[index]);}
+  setMaster(value){this.master.gain.setTargetAtTime(value*.68,this.ctx.currentTime,.04);}
+  meter(){this.analyser.getByteTimeDomainData(this.meterData);let sum=0;for(const x of this.meterData)sum+=(x-128)**2;return Math.sqrt(sum/this.meterData.length)/128;}
 }
+let audio=null;
 
-async function ensureAudio() {
-  if (!engine) engine = new AudioEngine();
-  if (engine.ctx.state !== 'running') await engine.ctx.resume();
-  if (engine.ctx.state !== 'running') throw new Error('Нажми PLAY ещё раз, чтобы включить звук.');
-  return engine;
+// Control bindings: the selected layer owns its wave, position and effect chain.
+const effectSpecs=[['warmth','Тепло','НАСЫЩЕНИЕ'],['motion','Колебание','МОДУЛЯЦИЯ'],['echo','Эхо','ЗАДЕРЖКА'],['fog','Туман','РЕВЕРБЕРАЦИЯ']];
+$('#effect-controls').innerHTML=effectSpecs.map(([key,name,label])=>`<div class="effect"><button class="dial" data-effect="${key}" role="slider" aria-label="${name}: ${label.toLowerCase()} выбранного голоса" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><svg viewBox="0 0 56 56" aria-hidden="true"><circle class="dial-track" cx="28" cy="28" r="22.5"/><circle class="dial-fill" cx="28" cy="28" r="22.5"/></svg><span class="dial-number" aria-hidden="true">0</span></button><span class="effect-info"><strong>${name}</strong><small>${label}</small></span></div>`).join('');
+$('#steps').innerHTML=Array.from({length:16},(_,i)=>`<button class="step" data-step="${i}" aria-label="Шаг ${i+1}" aria-pressed="false"></button>`).join('');
+function rangeFill(input){const percent=(Number(input.value)-Number(input.min))/(Number(input.max)-Number(input.min))*100;input.style.setProperty('--fill',`${percent}%`);}
+function syncVoice(){
+  const v=state.voices[state.selected];
+  $$('[data-voice]').forEach((el,i)=>el.setAttribute('aria-selected',String(i===state.selected)));
+  $('#voice-controls').setAttribute('aria-labelledby',`voice-${state.selected}`);
+  $$('[data-wave]').forEach(el=>el.setAttribute('aria-pressed',String(el.dataset.wave===v.wave)));
+  $('#wave-name').value=v.wave==='sawtooth'?'SAW':v.wave.toUpperCase();
+  $('#level').value=Math.round(v.level*100);$('#level-value').value=Math.round(v.level*100);
+  $('#pan').value=Math.round(v.pan*100);$('#pan-value').value=v.pan===0?'C':`${v.pan<0?'L':'R'} ${Math.round(Math.abs(v.pan)*100)}`;
+  $('#mute').setAttribute('aria-pressed',String(v.muted));$('#mute span').textContent=v.muted?'ГОЛОС ОТСУТСТВУЕТ':'ГОЛОС ПРИСУТСТВУЕТ';
+  $('#effects-voice').textContent=state.selected?'/ II':'/ I';
+  $('#voice-description').textContent=state.selected?'II / мелодический синтезатор':'I / низкий синтезатор';
+  $('#form-state').textContent=state.selected?'след / мелодия':'масса / низ';
+  $('#coord-x').textContent=v.tone.toFixed(2);$('#coord-y').textContent=v.density.toFixed(2);
+  $$('.dial').forEach(el=>{const value=Math.round(v[el.dataset.effect]*100);el.setAttribute('aria-valuenow',value);el.style.setProperty('--arc',value*1.06);el.style.setProperty('--angle',`${value*2.7-135}deg`);el.querySelector('.dial-number').textContent=String(value).padStart(2,'0');});
+  rangeFill($('#level'));rangeFill($('#pan'));
 }
-function tempo() { return Math.min(180, Math.max(45, Number($('#bpm').value) || 120)); }
-function schedule() {
-  if (!running) return;
-  const beat = 60 / tempo();
-  while (nextTime < engine.ctx.currentTime + .12) {
-    const step = stepIndex % 8;
-    const notes = [];
-    patterns.forEach((pattern, row) => { if (pattern[step]) engine.drum(row, nextTime); });
-    voices.forEach((voice, index) => {
-      const selected = voice.notes.map((on, n) => on ? n : -1).filter(n => n >= 0);
-      if (!selected.length || (index === 0 && step % 2 !== 0)) return;
-      const phrase = index === 0 ? [0, 2, 0, 1] : [3, 2, 0, 0, 3, 2, 1, 0];
-      const note = selected[phrase[index === 0 ? step / 2 : step] % selected.length];
-      engine.note(index, note, nextTime, beat * (index === 0 ? .98 : .42));
-      notes.push([index, note]);
-    });
-    visualQueue.push({ time: nextTime, step, notes });
-    nextTime += beat / 2;
-    stepIndex++;
+function updateVoice(key,value){state.voices[state.selected][key]=value;if(audio)audio.update(state.selected);syncVoice();}
+$$('[data-voice]').forEach(el=>el.addEventListener('click',()=>{state.selected=Number(el.dataset.voice);syncVoice();}));
+$$('[data-voice]').forEach(el=>el.addEventListener('keydown',e=>{if(['ArrowRight','ArrowLeft','ArrowUp','ArrowDown'].includes(e.key)){e.preventDefault();state.selected=1-state.selected;syncVoice();$(`#voice-${state.selected}`).focus();}}));
+$$('[data-wave]').forEach(el=>el.addEventListener('click',()=>updateVoice('wave',el.dataset.wave)));
+$('#level').addEventListener('input',e=>updateVoice('level',Number(e.target.value)/100));
+$('#pan').addEventListener('input',e=>updateVoice('pan',Number(e.target.value)/100));
+$('#mute').addEventListener('click',()=>updateVoice('muted',!state.voices[state.selected].muted));
+let dialDrag=null;
+$$('.dial').forEach(el=>{
+  const change=delta=>updateVoice(el.dataset.effect,clamp(state.voices[state.selected][el.dataset.effect]+delta));
+  el.addEventListener('pointerdown',e=>{dialDrag={el,y:e.clientY,value:state.voices[state.selected][el.dataset.effect]};el.setPointerCapture(e.pointerId);});
+  el.addEventListener('pointermove',e=>{if(dialDrag?.el===el)updateVoice(el.dataset.effect,clamp(dialDrag.value+(dialDrag.y-e.clientY)/150));});
+  el.addEventListener('pointerup',()=>dialDrag=null);el.addEventListener('pointercancel',()=>dialDrag=null);
+  el.addEventListener('wheel',e=>{e.preventDefault();change(e.deltaY<0?.025:-.025);},{passive:false});
+  el.addEventListener('keydown',e=>{if(['ArrowUp','ArrowRight','ArrowDown','ArrowLeft','Home','End'].includes(e.key)){e.preventDefault();if(e.key==='Home')updateVoice(el.dataset.effect,0);else if(e.key==='End')updateVoice(el.dataset.effect,1);else change(['ArrowUp','ArrowRight'].includes(e.key)?.02:-.02);}});
+});
+function syncDrums(){
+  $$('[data-drum]').forEach(el=>el.setAttribute('aria-pressed',String(el.dataset.drum===state.drum)));
+  $$('.step').forEach((el,i)=>{el.setAttribute('aria-pressed',String(!!state.patterns[state.drum][i]));el.setAttribute('aria-label',`${{kick:'Удар',snare:'Осколок',hat:'Пыль'}[state.drum]}, шаг ${i+1}`);});
+}
+$$('[data-drum]').forEach(el=>el.addEventListener('click',()=>{state.drum=el.dataset.drum;syncDrums();}));
+$$('.step').forEach((el,i)=>el.addEventListener('click',()=>{state.patterns[state.drum][i]=1-state.patterns[state.drum][i];syncDrums();}));
+$('#drums-mute').addEventListener('click',()=>{state.drumsMuted=!state.drumsMuted;$('#drums-mute').setAttribute('aria-pressed',state.drumsMuted);$('#drums-mute').textContent=state.drumsMuted?'ВЫКЛ':'ВКЛ';$('#drums-mute').setAttribute('aria-label',state.drumsMuted?'Включить барабаны':'Выключить барабаны');if(audio)audio.drums.gain.setTargetAtTime(state.drumsMuted?0:.56,audio.ctx.currentTime,.02);});
+$('#bpm').addEventListener('change',e=>{state.bpm=clamp(Number(e.target.value)||76,45,110);e.target.value=state.bpm;if(audio)audio.channels.forEach(c=>c.tempo(state.bpm));});
+$('#master').addEventListener('input',e=>{state.master=Number(e.target.value)/100;if(audio)audio.setMaster(state.master);$('#master-value').value=e.target.value;rangeFill(e.target);});
+function playbackUI(){document.body.classList.toggle('playing',state.running);$('#play').setAttribute('aria-pressed',String(state.running));$('#play').setAttribute('aria-label',state.running?'Остановить звучание':'Начать звучание');$('#play-label').textContent=state.running?'РАСТВОРИТЬ':'ОЖИВИТЬ';$('#status').innerHTML=`<i></i> ${state.running?'ПРИСУТСТВУЕТ':'ФОРМА СПИТ'}`;}
+async function togglePlayback(){
+  if(state.pending)return;
+  if(state.running){state.running=false;audio.stop();playbackUI();return;}
+  state.pending=true;$('#play-label').textContent='ПРОБУЖДЕНИЕ';
+  try{
+    if(!audio){const AudioContext=window.AudioContext||window.webkitAudioContext;if(!AudioContext)throw new Error('Web Audio недоступен');audio=new LacunaAudio(new AudioContext());}
+    await audio.ctx.resume();state.running=true;audio.start();playbackUI();
+  }catch(error){$('#status').textContent='НЕ УДАЛОСЬ ВКЛЮЧИТЬ ЗВУК';$('#play-label').textContent='ПОВТОРИТЬ';console.error(error);}finally{state.pending=false;}
+}
+$('#play').addEventListener('click',togglePlayback);
+document.addEventListener('keydown',e=>{if(e.code==='Space'&&!e.repeat&&!['INPUT','BUTTON','CANVAS'].includes(document.activeElement.tagName)&&!$('#guide').open){e.preventDefault();togglePlayback();}});
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&state.running){state.running=false;audio.stop();playbackUI();}});
+$('#guide-open').addEventListener('click',()=>$('#guide').showModal());$('#guide-close').addEventListener('click',()=>$('#guide').close());
+$('#guide').addEventListener('click',e=>{if(e.target===$('#guide')){const r=e.target.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)e.target.close();}});
+function syncMotion(){$('#motion').setAttribute('aria-pressed',String(state.moving));$('#motion').textContent=`ДВИЖЕНИЕ ${state.moving?'ВКЛ':'ВЫКЛ'}`;}
+$('#motion').addEventListener('click',()=>{state.moving=!state.moving;syncMotion();});
+syncVoice();syncDrums();syncMotion();rangeFill($('#master'));playbackUI();
+
+// Procedural particle sculpture. No image, model downloads or framework required.
+class Sculpture {
+  constructor(canvas){
+    this.visualVoices=state.voices.map(v=>({...v,waveNumber:['sine','triangle','sawtooth','square'].indexOf(v.wave),presence:v.muted?0:v.level}));this.visualSelected=state.selected;this.touch={x:0,y:0,amount:0,target:0};
+    this.canvas=canvas;this.width=1;this.height=1;this.time=0;this.last=0;this.energy=0;this.drag=null;
+    this.gl=canvas.getContext('webgl',{alpha:true,antialias:false,powerPreference:'low-power'});
+    if(this.gl)this.setupGL();else this.setupFallback();
+    new ResizeObserver(()=>this.resize()).observe(canvas);this.resize();
+    canvas.addEventListener('webglcontextlost',e=>{e.preventDefault();this.lost=true;});
+    canvas.addEventListener('webglcontextrestored',()=>{this.lost=false;this.setupGL();this.resize();});
+    canvas.addEventListener('pointerdown',e=>{const r=canvas.getBoundingClientRect();this.touch.x=(e.clientX-r.left)/r.width*2-1;this.touch.y=1-(e.clientY-r.top)/r.height*2;this.touch.target=1;const v=state.voices[state.selected];this.drag={x:e.clientX,y:e.clientY,tone:v.tone,density:v.density};canvas.setPointerCapture(e.pointerId);$('#gesture-hint').textContent='вправо — ярче · вверх — плотнее';this.perform(e.clientX);});
+    canvas.addEventListener('pointermove',e=>{if(!this.drag)return;const d=this.drag,v=state.voices[state.selected];v.tone=clamp(d.tone+(e.clientX-d.x)/this.width);v.density=clamp(d.density+(d.y-e.clientY)/this.height);if(audio)audio.update(state.selected);syncVoice();this.perform(e.clientX);});
+    const release=()=>{this.touch.target=0;this.drag=null;$('#gesture-hint').textContent='потяни: вправо — ярче, вверх — плотнее';};canvas.addEventListener('pointerup',release);canvas.addEventListener('pointercancel',release);
+    canvas.addEventListener('keydown',e=>{if(['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)){e.preventDefault();const key=['ArrowLeft','ArrowRight'].includes(e.key)?'tone':'density';updateVoice(key,clamp(state.voices[state.selected][key]+(['ArrowRight','ArrowUp'].includes(e.key)?.025:-.025)));}else if(e.code==='Space'){e.preventDefault();if(!e.repeat)togglePlayback();}});
+    requestAnimationFrame(t=>this.frame(t));
+  }
+  perform(clientX){
+    if(!audio||!state.running||audio.ctx.currentTime-(this.lastNote??-1)<.22)return;
+    this.lastNote=audio.ctx.currentTime;const rect=this.canvas.getBoundingClientRect();const index=Math.floor(clamp((clientX-rect.left)/rect.width)*4.99),scale=[0,3,7,10,14];
+    if(state.selected===0)audio.bass(38+scale[index],audio.ctx.currentTime+.008,.65);else audio.trace(62+scale[index],audio.ctx.currentTime+.008,2.1,.9);
+  }
+  setupFallback(){
+    const layer=document.createElement('canvas');layer.setAttribute('aria-hidden','true');layer.style.cssText='position:absolute;inset:0;width:100%;height:100%;pointer-events:none';this.canvas.after(layer);this.fallback=layer.getContext('2d');
+  }
+  renderFallback(){
+    const c=this.fallback,w=this.canvas.width,h=this.canvas.height;if(!c)return;c.canvas.width=w;c.canvas.height=h;c.clearRect(0,0,w,h);const size=Math.min(w,h)*.34,turn=this.time*.04;
+    for(let i=0;i<6500;i++){const u=i*2.399963,v=i*.75487766,r=.72+Math.cos(v)*.24;let x=Math.cos(u)*r,y=Math.sin(u)*r,z=Math.sin(v)*.27;const tx=x*Math.cos(turn)+z*Math.sin(turn);x=tx;const py=y*.86-z*.5;c.fillStyle=`rgba(225,225,225,${.17+(Math.sin(i)*.5+.5)*.35})`;c.fillRect(w/2+(x*.85-py*.35)*size,h*.46+(x*.35+py*.85)*size,this.dpr,this.dpr);}
+  }
+  setupGL(){
+    const gl=this.gl;
+    const vertex=`precision highp float;
+attribute vec4 aSeed;
+uniform float uTime,uAspect,uScale,uEnergy,uSelected,uDpr,uWave0,uWave1;
+uniform vec4 uVoice0,uVoice1,uFx0,uFx1;
+uniform vec3 uTouch;
+varying float vAlpha,vLayer,vDepth,vWarm;
+void main(){
+ float u=aSeed.x*6.2831853,v=aSeed.y*6.2831853,layer=aSeed.w;
+ vec4 config=mix(uVoice0,uVoice1,layer);
+ vec4 fx=mix(uFx0,uFx1,layer);
+ float breathe=sin(uTime*(.23+fx.y*.5)+u*2.)*(.012+fx.y*.025);
+ float wave=mix(uWave0,uWave1,layer);
+ float folds=sin(u*(2.+wave)+v*2.+uTime*.13)*.11+sin(v*5.-u*2.)*.035;
+ float band=cos(v)*(.19+config.y*.17);
+ float radius=.66+band*cos(u*.5)+folds*.36;
+ vec3 p=vec3(radius*cos(u),radius*sin(u),band*sin(u*.5)+sin(v)*.055);
+ float pull=sin(u*2.+uTime*.06)*.14;
+ p.x*=1.07+pull;
+ p.y*=.86-pull*.45;
+ p.z+=sin(u*3.+v*.5+uTime*.07)*.12;
+ float touchDistance=length(p.xy-uTouch.xy);
+ p.z+=sin(touchDistance*5.-uTime*.8)*exp(-touchDistance*1.6)*uTouch.z*.12;
+ p.y+=sin(u*2.+.5)*.12;
+ p.x+=sin(v*3.+uTime*.08)*(.025+fx.z*.065);
+ float scatter=pow(aSeed.z,16.)*(.04+config.z*.10);
+ p+=normalize(p)*scatter;
+ p*=mix(.78,1.08,layer)*(1.+breathe+uEnergy*.12);
+ float tilt=-.83;float ct=cos(tilt),st=sin(tilt);
+ p.xy=mat2(ct,-st,st,ct)*p.xy;
+ float turn=sin(uTime*.09)*.30+.36;float c=cos(turn),s=sin(turn);
+ p.xz=mat2(c,-s,s,c)*p.xz;
+ float pitch=.55;float cp=cos(pitch),sp=sin(pitch);
+ p.yz=mat2(cp,-sp,sp,cp)*p.yz;
+ float depth=3.3-p.z,zoom=3.3/depth;
+ gl_Position=vec4(p.x*zoom*uScale/uAspect,p.y*zoom*uScale+.075,0.,1.);
+ gl_PointSize=clamp((1.0+aSeed.z*.85)*uDpr*zoom, .65,3.5);
+ float selected=1.-abs(layer-uSelected);
+ vAlpha=(.46+aSeed.z*.42)*( .53+selected*.47 )*(.6+config.y*.6);
+ vAlpha*=mix(.2,1.,config.w);
+ vDepth=zoom;vLayer=layer;vWarm=fx.x;
+}`;
+    const fragment=`precision mediump float;varying float vAlpha,vLayer,vDepth,vWarm;void main(){float d=length(gl_PointCoord-.5);if(d>.5)discard;float a=(1.-smoothstep(.15,.5,d))*vAlpha;vec3 color=vec3(mix(.84,.97,vLayer)*(1.-vWarm*.08));gl_FragColor=vec4(color*vDepth,a);}`;
+    const compile=(type,source)=>{const s=gl.createShader(type);gl.shaderSource(s,source);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(s));return s;};
+    this.program=gl.createProgram();gl.attachShader(this.program,compile(gl.VERTEX_SHADER,vertex));gl.attachShader(this.program,compile(gl.FRAGMENT_SHADER,fragment));gl.linkProgram(this.program);if(!gl.getProgramParameter(this.program,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(this.program));gl.useProgram(this.program);
+    this.count=innerWidth<761?22000:46000;const points=new Float32Array(this.count*4);let seed=37192;
+    const random=()=>{seed=(Math.imul(seed,1664525)+1013904223)|0;return(seed>>>0)/4294967296;};
+    for(let i=0;i<this.count;i++){points[i*4]=random();points[i*4+1]=(Math.floor(random()*32)+.08*random())/32;points[i*4+2]=random();points[i*4+3]=i%2;}
+    this.buffer=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,this.buffer);gl.bufferData(gl.ARRAY_BUFFER,points,gl.STATIC_DRAW);const attr=gl.getAttribLocation(this.program,'aSeed');gl.enableVertexAttribArray(attr);gl.vertexAttribPointer(attr,4,gl.FLOAT,false,0,0);
+    this.uniforms={};for(const name of ['uTime','uAspect','uScale','uEnergy','uSelected','uDpr','uWave0','uWave1','uVoice0','uVoice1','uFx0','uFx1','uTouch'])this.uniforms[name]=gl.getUniformLocation(this.program,name);
+    gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE);gl.clearColor(0,0,0,0);
+  }
+  resize(){
+    const r=this.canvas.getBoundingClientRect();this.width=r.width;this.height=r.height;this.dpr=Math.min(devicePixelRatio||1,2);
+    this.canvas.width=Math.round(r.width*this.dpr);this.canvas.height=Math.round(r.height*this.dpr);if(this.gl)this.gl.viewport(0,0,this.canvas.width,this.canvas.height);
+  }
+  frame(now){
+    requestAnimationFrame(t=>this.frame(t));const delta=Math.min((now-this.last)/1000,.05);this.last=now;if(document.hidden)return;
+    if(state.moving)this.time+=delta;
+    const ease=1-Math.exp(-delta*7),gestureEase=1-Math.exp(-delta*5);
+    this.visualSelected+=(state.selected-this.visualSelected)*ease;
+    this.touch.amount+=(this.touch.target-this.touch.amount)*gestureEase;
+    this.visualVoices.forEach((v,i)=>{const target=state.voices[i];for(const key of ['tone','density','fog','warmth','motion','echo'])v[key]+=(target[key]-v[key])*ease;v.presence+=((target.muted?0:target.level)-v.presence)*ease;v.waveNumber+=(['sine','triangle','sawtooth','square'].indexOf(target.wave)-v.waveNumber)*ease;});
+    this.energy+=( (state.running&&audio?audio.meter():0)-this.energy)*.12;
+    if(audio&&state.running){let current;while(audio.queue.length&&audio.queue[0].time<=audio.ctx.currentTime)current=audio.queue.shift();if(current){$$('.step').forEach((el,i)=>el.classList.toggle('current',i===current.step));$('#step-counter').textContent=`${String(current.step+1).padStart(2,'0')} / 16`;}}
+    else if(!state.running&&$('.step.current'))$$('.step').forEach(el=>el.classList.remove('current'));
+    if(!this.gl){this.renderFallback();return;}if(this.lost)return;
+    const gl=this.gl,u=this.uniforms;gl.clear(gl.COLOR_BUFFER_BIT);gl.useProgram(this.program);
+    gl.uniform1f(u.uTime,this.time);gl.uniform1f(u.uAspect,this.width/this.height);gl.uniform1f(u.uScale,this.width<500?Math.min(this.width/this.height*.76,.66):.64);gl.uniform1f(u.uEnergy,state.moving?this.energy:0);gl.uniform1f(u.uSelected,this.visualSelected);gl.uniform3f(u.uTouch,this.touch.x,this.touch.y,state.moving?this.touch.amount:0);gl.uniform1f(u.uDpr,this.dpr);
+    this.visualVoices.forEach((v,i)=>{gl.uniform4f(u[`uVoice${i}`],v.tone,v.density,v.fog,v.presence);gl.uniform4f(u[`uFx${i}`],v.warmth,v.motion,v.echo,0);gl.uniform1f(u[`uWave${i}`],v.waveNumber);});gl.drawArrays(gl.POINTS,0,this.count);
   }
 }
-function animate() {
-  if (!running) return;
-  while (visualQueue.length && visualQueue[0].time <= engine.ctx.currentTime) {
-    const event = visualQueue.shift(); currentStep = event.step;
-    document.querySelectorAll('.step').forEach(button => button.classList.toggle('current', Number(button.dataset.step) === currentStep));
-    document.querySelectorAll('.note').forEach(button => button.classList.toggle('sounding', event.notes.some(([v, n]) => v === Number(button.dataset.voice) && n === Number(button.dataset.note))));
-    $('#status').textContent = `RITUAL IN PROGRESS · ${currentStep + 1}/8`;
-  }
-  frame = requestAnimationFrame(animate);
-}
-async function play() {
-  if (running || starting) return;
-  starting = true;
-  try {
-    await ensureAudio();
-    if (!starting) return;
-    engine.updateEffects();
-    running = true; stepIndex = 0; nextTime = engine.ctx.currentTime + .06;
-    $('#play').setAttribute('aria-pressed', 'true');
-    schedule(); timer = setInterval(schedule, 25); animate();
-  } catch (error) { $('#status').textContent = error.message; }
-  finally { starting = false; }
-}
-function stop() {
-  running = false; starting = false;
-  clearInterval(timer); cancelAnimationFrame(frame); visualQueue = [];
-  engine?.stopSources();
-  $('#play').setAttribute('aria-pressed', 'false');
-  document.querySelectorAll('.current,.sounding').forEach(button => button.classList.remove('current', 'sounding'));
-  $('#status').textContent = 'READY TO HAUNT';
-}
-$('#play').addEventListener('click', play);
-$('#stop').addEventListener('click', stop);
-document.querySelectorAll('.wave').forEach(button => button.addEventListener('click', () => {
-  const index = Number(button.dataset.voice); voices[index].wave = button.dataset.wave;
-  document.querySelectorAll(`.wave[data-voice="${index}"]`).forEach(wave => wave.setAttribute('aria-pressed', String(wave === button)));
-}));
-async function audition(index, note) {
-  try { await ensureAudio(); engine.note(index, note, engine.ctx.currentTime, .3); }
-  catch (error) { $('#status').textContent = error.message; }
-}
-document.querySelectorAll('.note').forEach(button => button.addEventListener('click', () => {
-  const index = Number(button.dataset.voice), note = Number(button.dataset.note);
-  voices[index].notes[note] = !voices[index].notes[note];
-  button.setAttribute('aria-pressed', String(voices[index].notes[note]));
-  if (voices[index].notes[note]) audition(index, note);
-}));
-document.querySelectorAll('.step').forEach(button => button.addEventListener('click', () => {
-  const row = Number(button.dataset.row), step = Number(button.dataset.step);
-  patterns[row][step] = patterns[row][step] ? 0 : 1;
-  button.setAttribute('aria-pressed', String(Boolean(patterns[row][step])));
-}));
-document.querySelectorAll('.drum-name').forEach(button => button.addEventListener('click', async () => {
-  try { await ensureAudio(); engine.drum(Number(button.dataset.drum), engine.ctx.currentTime); }
-  catch (error) { $('#status').textContent = error.message; }
-}));
-document.querySelectorAll('input[type=range]').forEach(input => input.addEventListener('input', () => {
-  paintRange(input);
-  if (input.dataset.voice !== undefined) {
-    const index = Number(input.dataset.voice), param = input.dataset.param;
-    voices[index][param] = param === 'pan' ? Number(input.value) / 100 : Number(input.value);
-    if (engine) engine.smooth(param === 'pan' ? engine.channels[index].pan.pan : engine.channels[index].gain.gain, Number(input.value) / 100);
-    if (engine && index === 1) engine.smooth(param === 'pan' ? engine.haloPan.pan : engine.haloVolume.gain, Number(input.value) / 100);
-    if (engine && index === 0) engine.smooth(param === 'pan' ? engine.organPan.pan : engine.organVolume.gain, Number(input.value) / 100);
-  } else { engine?.updateEffects(); }
-}));
-$('#bpm').addEventListener('change', () => { $('#bpm').value = tempo(); engine?.updateEffects(); });
-$('#motion').addEventListener('click', () => {
-  const off = document.body.classList.toggle('still');
-  $('#motion').setAttribute('aria-pressed', String(!off)); $('#motion').textContent = off ? 'GLITCH OFF' : 'GLITCH ON';
-  resetGlitch();
-});
-const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
-let glitchTimer, glitchEnd;
-function resetGlitch() {
-  clearTimeout(glitchTimer); clearTimeout(glitchEnd);
-  document.body.classList.remove('glitch-burst');
-  if (reducedMotion.matches || document.hidden || document.body.classList.contains('still')) return;
-  glitchTimer = setTimeout(() => {
-    if (document.hidden || reducedMotion.matches || document.body.classList.contains('still')) return;
-    document.body.classList.add('glitch-burst');
-    glitchEnd = setTimeout(resetGlitch, 1600);
-  }, 6000 + Math.random() * 6000);
-}
-reducedMotion.addEventListener('change', resetGlitch);
-document.addEventListener('visibilitychange', resetGlitch);
-window.addEventListener('pagehide', () => { clearTimeout(glitchTimer); clearTimeout(glitchEnd); });
-resetGlitch();
-const keys = ['KeyA', 'KeyS', 'KeyD', 'KeyF', 'KeyJ', 'KeyK', 'KeyL', 'Semicolon'];
-document.addEventListener('keydown', event => {
-  if (event.repeat || /INPUT|TEXTAREA/.test(document.activeElement.tagName) || event.metaKey || event.ctrlKey || event.altKey) return;
-  if (event.code === 'Space') { event.preventDefault(); running ? stop() : play(); return; }
-  const key = keys.indexOf(event.code);
-  if (key < 0) return;
-  event.preventDefault(); audition(Math.floor(key / 4), key % 4);
-  $(`.note[data-voice="${Math.floor(key / 4)}"][data-note="${key % 4}"]`).classList.add('sounding');
-});
-document.addEventListener('keyup', event => {
-  const key = keys.indexOf(event.code);
-  if (key >= 0) $(`.note[data-voice="${Math.floor(key / 4)}"][data-note="${key % 4}"]`).classList.remove('sounding');
-});
-document.addEventListener('visibilitychange', () => { if (document.hidden) stop(); });
-window.addEventListener('pagehide', stop);
+const sculpture=new Sculpture($('#field'));

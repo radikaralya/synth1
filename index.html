@@ -1,45 +1,26 @@
 <!doctype html>
 <html lang="ru">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#f5c4ef">
-  <meta name="description" content="SYN†H — двухголосный witch house синтезатор и барабанный секвенсор.">
-  <title>SYN†H — pink ritual</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%23f5c4ef'/%3E%3Ctext x='32' y='48' text-anchor='middle' font-size='52' fill='%23a33c80'%3E†%3C/text%3E%3C/svg%3E">
-  <link rel="stylesheet" href="stylesheets/style.css">
-  <link rel="stylesheet" href="stylesheets/layout.css">
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0a0a0a"><meta name="description" content="Lacuna — звуковая скульптура. Два голоса, память и пространство между ними.">
+  <title>Lacuna — sound in the absence</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%230a0a0a'/%3E%3Cellipse cx='32' cy='32' rx='22' ry='14' fill='none' stroke='%23ededed' stroke-width='2' transform='rotate(-35 32 32)'/%3E%3C/svg%3E">
+  <link rel="preload" href="fonts/InstrumentSerif-Regular.ttf" as="font" type="font/ttf" crossorigin>
+  <link rel="stylesheet" href="stylesheets/style.css"><link rel="stylesheet" href="stylesheets/layout.css">
   <script src="javascripts/script.js" defer></script>
 </head>
 <body>
-  <div class="background" aria-hidden="true"></div>
-  <div class="glitch glitch-one" aria-hidden="true"></div>
-  <div class="glitch glitch-two" aria-hidden="true"></div>
-  <main class="instrument" aria-label="Синтезатор SYN†H">
-    <header class="transport">
-      <div class="transport-buttons">
-        <button id="play" aria-label="Запустить секвенсор" aria-pressed="false"><span class="play-icon"></span> PLAY</button>
-        <button id="stop" aria-label="Остановить секвенсор"><span class="stop-icon"></span> STOP</button>
-      </div>
-      <h1 aria-label="SYNTH">SYN†H</h1>
-      <label class="tempo">BPM <input id="bpm" type="number" min="45" max="180" value="88" aria-label="Темп, ударов в минуту"></label>
-    </header>
-    <div class="voices" id="voices"></div>
-    <div class="lower-panels">
-      <section class="drums" aria-labelledby="drums-title">
-        <h2 id="drums-title">DRUM SEQUENCER</h2>
-        <div id="drum-grid"></div>
-      </section>
-      <section class="effects" aria-labelledby="effects-title">
-        <h2 id="effects-title">EFFECTS</h2>
-        <label>DISTORTION <input id="distortion" type="range" min="0" max="100" value="94" aria-label="Distortion"></label>
-        <label>FILTER <input id="filter" type="range" min="0" max="100" value="82" aria-label="Частота фильтра"></label>
-        <label>DELAY <input id="delay" type="range" min="0" max="100" value="42" aria-label="Delay"></label>
-        <label>REVERB <input id="reverb" type="range" min="0" max="100" value="48" aria-label="Reverb"></label>
-      </section>
-    </div>
-    <label class="master">MASTER <input id="master" type="range" min="0" max="100" value="52" aria-label="Общая громкость"></label>
+  <div class="grain" aria-hidden="true"></div>
+  <header class="masthead"><a class="identity" href="#" aria-label="Lacuna"><span class="identity-mark">◌</span> LACUNA</a><span class="header-note">два голоса / одно касание</span><button id="guide-open" class="text-button">Как играть <span>↗</span></button></header>
+  <main class="instrument">
+    <div class="editorial"><p class="eyebrow">звук, оставшийся между</p><h1>Lacuna</h1><p class="subtitle">потяни за пустоту</p></div>
+    <section class="sculpture" aria-label="Живая звуковая форма"><canvas id="field" aria-label="Перетаскивайте форму: по горизонтали — тембр, по вертикали — плотность" tabindex="0" role="application"></canvas><div class="specimen-label"><span>◜</span><span id="form-state">МЕЖДУ ПРИСУТСТВИЕМ И ПАМЯТЬЮ</span></div><div class="axis-x" aria-hidden="true"><span>ЗАМКНУТО</span><span>РАСКРЫТО</span></div><div class="form-hint"><span class="crosshair">＋</span><span id="gesture-hint">потяни: вправо — ярче, вверх — плотнее</span></div><div class="coordinate" aria-hidden="true">X <span id="coord-x">0.38</span><br>Y <span id="coord-y">0.62</span></div></section>
+    <aside class="voices" aria-label="Два звуковых слоя"><p class="section-label">Материя</p><div class="voice-tabs" role="tablist" aria-label="Выбор голоса"><button id="voice-0" role="tab" aria-selected="true" aria-controls="voice-controls" data-voice="0"><span class="voice-number">I</span><span><strong>Масса</strong><small>низ / тяжесть</small></span><i class="voice-indicator"></i></button><button id="voice-1" role="tab" aria-selected="false" aria-controls="voice-controls" data-voice="1"><span class="voice-number">II</span><span><strong>След</strong><small>мелодия / шлейф</small></span><i class="voice-indicator"></i></button></div><div id="voice-controls" role="tabpanel" aria-labelledby="voice-0"><div class="control-heading"><span>ФОРМА ВОЛНЫ</span><output id="wave-name">TRIANGLE</output></div><div class="waves" aria-label="Тип волны"><button data-wave="sine" aria-label="Синус" aria-pressed="false"><svg viewBox="0 0 40 24"><path d="M2 12Q11 -7 20 12T38 12"/></svg></button><button data-wave="triangle" aria-label="Треугольник" aria-pressed="true"><svg viewBox="0 0 40 24"><path d="M2 20 20 4 38 20"/></svg></button><button data-wave="sawtooth" aria-label="Пила" aria-pressed="false"><svg viewBox="0 0 40 24"><path d="M3 20 35 4V20"/></svg></button><button data-wave="square" aria-label="Прямоугольник" aria-pressed="false"><svg viewBox="0 0 40 24"><path d="M2 19H10V5H28V19H38"/></svg></button></div><label class="linear-control"><span>ПРИСУТСТВИЕ <output id="level-value">72</output></span><input id="level" type="range" min="0" max="100" value="72" aria-label="Громкость выбранного голоса"></label><label class="linear-control"><span>ПОЛОЖЕНИЕ <output id="pan-value">L 22</output></span><input id="pan" type="range" min="-100" max="100" value="-22" aria-label="Панорама выбранного голоса"></label><button id="mute" class="text-button mute-button" aria-pressed="false">◉ <span>ГОЛОС ПРИСУТСТВУЕТ</span></button></div><div class="voice-footnote"><span id="voice-description">I / низкий синтезатор</span><span class="tiny-line"></span></div></aside>
+    <aside class="effects" aria-label="Цепочка эффектов выбранного голоса"><p class="section-label">Превращения <span id="effects-voice">/ I</span></p><div id="effect-controls"></div></aside>
+    <section class="rhythm" aria-label="Барабанный секвенсор"><div class="rhythm-heading"><p class="section-label">Пульс</p><span id="step-counter">01 / 16</span><button id="drums-mute" class="text-button" aria-pressed="false" aria-label="Выключить барабаны">ВКЛ</button></div><div class="drum-tabs" role="group" aria-label="Выбор барабана"><button data-drum="kick" aria-pressed="true">УДАР</button><button data-drum="snare" aria-pressed="false">ОСКОЛОК</button><button data-drum="hat" aria-pressed="false">ПЫЛЬ</button></div><div id="steps" class="steps" aria-label="16 шагов выбранного барабана"></div><p class="rhythm-note">касание точки меняет ритм</p></section>
+    <section class="transport" aria-label="Воспроизведение"><button id="play" class="play-button" aria-label="Начать звучание"><span class="play-icon">▶</span><span id="play-label">ОЖИВИТЬ</span></button><span class="transport-description">пробел — начать<br>или отпустить</span></section>
   </main>
-  <footer><span id="status" role="status">READY TO HAUNT</span><span>A S D F / J K L ; <span class="divider">†</span> SPACE — PLAY / STOP</span><button id="motion" aria-pressed="true" aria-label="Анимация фона">GLITCH ON</button></footer>
+  <footer class="footline"><span class="live-state" role="status" id="status"><i></i> ФОРМА СПИТ</span><label class="bpm-control"><input id="bpm" type="number" min="45" max="110" value="76" aria-label="Темп в BPM"> BPM</label><span class="footer-center">ре минор <span>·</span> lacuna</span><button id="motion" class="text-button" aria-pressed="true">ДВИЖЕНИЕ ВКЛ</button><label class="master-control">OUT <input id="master" type="range" min="0" max="100" value="58" aria-label="Общая громкость"><output id="master-value">58</output></label></footer>
+  <dialog id="guide" aria-labelledby="guide-title"><button id="guide-close" class="dialog-close" aria-label="Закрыть">×</button><p class="eyebrow">LACUNA / КЛЮЧ К ФОРМЕ</p><h2 id="guide-title">Играть<br><em>отсутствием.</em></h2><p class="guide-intro">Лакуна — пустое место, которое сохраняет след. Здесь два звуковых слоя собираются вокруг пустоты: низкая «Масса» и растворяющийся «След». Форма — их общий портрет.</p><dl><div><dt>01 / Оживить</dt><dd>Запусти оригинальный четырёхтактовый рисунок. Пробел запускает и останавливает его. При остановке остаётся короткий естественный шлейф.</dd></div><div><dt>02 / Коснуться</dt><dd>Выбери «Массу» или «След». Потяни форму: вправо — ярче тембр, вверх — плотнее звучание. На клавиатуре используй стрелки, когда форма в фокусе.</dd></div><div><dt>03 / Превратить</dt><dd>Четыре круга — насыщение, колебание высоты, эхо и реверберация. Вращай колесом, тяни вверх или используй стрелки. У каждого голоса своя цепочка и панорама.</dd></div><div><dt>04 / Собрать пульс</dt><dd>Выбери удар, осколок или пыль. Шестнадцать точек — шаги ритма, по четыре на долю. Нажатие добавляет или убирает событие.</dd></div></dl><p class="guide-end">Два синтезатора → отдельные эффекты и L/R → общий выход.<br>Все тембры синтезированы в браузере. Наушники раскрывают пространство.</p></dialog>
 </body>
 </html>
