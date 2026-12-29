@@ -42,3 +42,4 @@ body[data-layer="2"] #field{filter:contrast(1.8);transform:scale(.88)}
 @media(min-width:761px) and (max-width:950px){#settings{gap:0}#settings button{font-size:10px}.memory button{font-size:11px}}
 @media(max-width:760px){.instrument{grid-template-rows:155px 555px auto auto auto}.sequence{top:0}#orbit{height:60%;top:46%;width:min(92%,435px)}.memory{grid-area:3/1/4/3;margin:18px 0 40px}.voices,.effects{grid-row:4}.rhythm{grid-row:5}.form-hint{bottom:96px}#settings{gap:4px}#settings button{font-size:11px}#layers button{font-size:23px}}
 @media(prefers-reduced-motion:reduce){#orbit button,#field{transition:none}}
+@media(max-width:760px){.instrument{grid-template-rows:205px 555px auto auto auto}}
