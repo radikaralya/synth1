@@ -15,6 +15,33 @@ const state = {
   patterns:{kick:[1,0,0,0,0,0,1,0,0,1,0,0,0,0,1,0],snare:[0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0],hat:[1,0,1,0,1,0,1,1,1,0,1,0,1,0,1,0]}
 };
 
+const scale=[0,2,3,5,7,8,10];
+const degree=n=>scale[(n%7+7)%7]+12*Math.floor(n/7);
+Object.assign(state,{track:0,decay:0,swing:7,lines:[0,1].map(id=>({
+  length:16,octave:0,chance:100,direction:1,
+  notes:Array.from({length:16},(_,i)=>({
+    on:(id?[0,3,11,14]:[0,6,10]).includes(i),
+    pitch:id?({0:0,3:8,11:6,14:4}[i]??[2,4,0,6][i%4]):i===10?4:0,
+    gate:id?(i===0?20:i===14?6:10):i===0?8:4
+  }))
+}))});
+const keys=['voices','lines','patterns','drum','drumsMuted','bpm','master','swing','decay'];
+const snapshot=()=>JSON.stringify(Object.fromEntries(keys.map(k=>[k,state[k]])));
+const original=snapshot();
+const position=(line,step)=>line.direction===1?step%line.length:line.length-1-step%line.length;
+function evolve(){
+  for(const l of state.lines){
+    if(Math.random()>=state.decay/100)continue;
+    const n=l.notes[1+Math.floor(Math.random()*(l.length-1))];
+    if(n.on&&Math.random()<.55)n.pitch=clamp(n.pitch+(Math.random()<.5?-1:1),-4,10);
+    else n.on=!n.on;
+  }
+  if(Math.random()<state.decay/100){
+    const i=1+Math.floor(Math.random()*15);
+    state.patterns.hat[i]=state.patterns.hat[i]?0:.7;
+  }
+  paint();syncDrums();
+}
 function softCurve(amount) {
   const curve = new Float32Array(4096), k = 1 + amount * 3.5;
   for(let i=0;i<curve.length;i++){const x=i*2/(curve.length-1)-1;curve[i]=Math.tanh(x*k)/Math.tanh(k);}
@@ -92,7 +119,7 @@ class LacunaAudio {
   }
   bass(note,time,duration) {
     const c=state.voices[0],env=this.ctx.createGain(),amp=.32*(.45+c.density*.75),end=time+duration;
-    env.gain.setValueAtTime(0,time);env.gain.linearRampToValueAtTime(amp,time+.032);env.gain.exponentialRampToValueAtTime(amp*.64,time+.15);env.gain.setTargetAtTime(.0001,time+duration*.64,.075);env.connect(this.channels[0].input);
+    env.gain.setValueAtTime(0,time);env.gain.linearRampToValueAtTime(amp,time+.032);env.gain.exponentialRampToValueAtTime(amp*.64,time+Math.min(.15,duration*.5));env.gain.setTargetAtTime(.0001,time+duration*.64,Math.min(.075,duration*.056));env.connect(this.channels[0].input);
     this.oscillator(c.wave,midi(note),time,end,env,-2);
     const sub=this.ctx.createGain();sub.gain.value=.4;sub.connect(env);this.oscillator('sine',midi(note-12),time,end,sub);
     const overtone=this.ctx.createGain();overtone.gain.value=.11; overtone.connect(env);this.oscillator('sine',midi(note+12),time,end,overtone,3);
@@ -124,16 +151,24 @@ class LacunaAudio {
   }
   schedule(step,time) {
     const beat=60/state.bpm, local=step%16, bar=Math.floor(step/16)%4;
-    const roots=[38,34,41,36], chords=[[62,65,69,76],[58,62,65,69],[60,64,69,72],[60,62,67,74]];
-    for(const kind of ['kick','snare','hat'])if(state.patterns[kind][local])this.hit(kind,time+(kind==='snare'?.012:0),kind==='hat'?(local%4===0?.8:.48):1);
-    if([0,6,10].includes(local))this.bass(roots[bar]+(local===10?7:0),time,beat*(local===0?1.9:.95));
-    if(local===0)this.chord(chords[bar],time+.035,beat*5.2);
-    const melodies=[[76,null,72,69],[69,72,null,65],[76,null,72,69],[74,67,69,null]], index=[3,7,11,14].indexOf(local);
-    if(index>=0&&melodies[bar][index]!==null)this.trace(melodies[bar][index],time,beat*(index===3?1.6:2.6),.82);
-    this.queue.push({step:local,time});
+    if(step&&local===0&&state.decay)evolve();
+    for(const [kind,row] of Object.entries(state.patterns))if(row[local])
+      this.hit(kind,time+(kind==='snare'?.012:0),row[local]*(kind==='hat'?(local%4===0?.8:.48):1));
+    state.lines.forEach((line,id)=>{
+      const index=position(line,step), n=line.notes[index];
+      if(!n.on||Math.random()*100>=line.chance)return;
+      const duration=beat*n.gate/4,offset=line.octave*12;
+      if(!id)this.bass(38+degree([0,-2,2,-1][bar]+n.pitch)+offset,time,duration);
+      else if(index===0)this.chord([[62,65,69,76],[58,62,65,69],[60,64,69,72],[60,62,67,74]][bar].map(x=>{
+        const d=Array.from({length:15},(_,j)=>j-4).find(k=>degree(k)===x-62);
+        return 62+degree(d+n.pitch)+offset;
+      }),time+.035,duration);
+      else this.trace(62+degree(n.pitch)+offset,time,duration,.82);
+    });
+    this.queue.push({step:local,time,absolute:step});
   }
   start(){for(const c of this.channels){c.input.gain.cancelScheduledValues(this.ctx.currentTime);c.input.gain.setTargetAtTime(1,this.ctx.currentTime,.01);}this.drums.gain.setTargetAtTime(state.drumsMuted?0:.56,this.ctx.currentTime,.01);this.nextStep=0;this.nextTime=this.ctx.currentTime+.06;this.queue=[];this.tick();this.timer=setInterval(()=>this.tick(),25);}
-  tick(){while(this.nextTime<this.ctx.currentTime+.13){this.schedule(this.nextStep,this.nextTime);const swing=this.nextStep%2===0?1.075:.925;this.nextTime+=60/state.bpm/4*swing;this.nextStep++;}}
+  tick(){while(this.nextTime<this.ctx.currentTime+.13){this.schedule(this.nextStep,this.nextTime);const swing=1+(this.nextStep%2?-1:1)*state.swing/100;this.nextTime+=60/state.bpm/4*swing;this.nextStep++;}}
   stop(){clearInterval(this.timer);this.timer=null;this.queue=[];for(const c of this.channels)c.input.gain.setTargetAtTime(0,this.ctx.currentTime,.009);this.drums.gain.setTargetAtTime(0,this.ctx.currentTime,.009);for(const source of this.active){try{source.stop(this.ctx.currentTime+.08);}catch{}}}
   update(index){this.channels[index].update(state.voices[index]);}
   setMaster(value){this.master.gain.setTargetAtTime(value*.68,this.ctx.currentTime,.04);}
@@ -163,8 +198,8 @@ function syncVoice(){
   rangeFill($('#level'));rangeFill($('#pan'));
 }
 function updateVoice(key,value){state.voices[state.selected][key]=value;if(audio)audio.update(state.selected);syncVoice();}
-$$('[data-voice]').forEach(el=>el.addEventListener('click',()=>{state.selected=Number(el.dataset.voice);syncVoice();}));
-$$('[data-voice]').forEach(el=>el.addEventListener('keydown',e=>{if(['ArrowRight','ArrowLeft','ArrowUp','ArrowDown'].includes(e.key)){e.preventDefault();state.selected=1-state.selected;syncVoice();$(`#voice-${state.selected}`).focus();}}));
+$$('[data-voice]').forEach(el=>el.addEventListener('click',()=>{selectTrack(+el.dataset.voice);}));
+$$('[data-voice]').forEach(el=>el.addEventListener('keydown',e=>{if(['ArrowRight','ArrowLeft','ArrowUp','ArrowDown'].includes(e.key)){e.preventDefault();selectTrack(1-state.selected);$(`#voice-${state.selected}`).focus();}}));
 $$('[data-wave]').forEach(el=>el.addEventListener('click',()=>updateVoice('wave',el.dataset.wave)));
 $('#level').addEventListener('input',e=>updateVoice('level',Number(e.target.value)/100));
 $('#pan').addEventListener('input',e=>updateVoice('pan',Number(e.target.value)/100));
@@ -182,12 +217,12 @@ function syncDrums(){
   $$('[data-drum]').forEach(el=>el.setAttribute('aria-pressed',String(el.dataset.drum===state.drum)));
   $$('.step').forEach((el,i)=>{el.setAttribute('aria-pressed',String(!!state.patterns[state.drum][i]));el.setAttribute('aria-label',`${{kick:'Удар',snare:'Осколок',hat:'Пыль'}[state.drum]}, шаг ${i+1}`);});
 }
-$$('[data-drum]').forEach(el=>el.addEventListener('click',()=>{state.drum=el.dataset.drum;syncDrums();}));
-$$('.step').forEach((el,i)=>el.addEventListener('click',()=>{state.patterns[state.drum][i]=1-state.patterns[state.drum][i];syncDrums();}));
+$$('[data-drum]').forEach(el=>el.addEventListener('click',()=>{state.drum=el.dataset.drum;selectTrack(2);}));
+$$('.step').forEach((el,i)=>el.addEventListener('click',()=>{state.patterns[state.drum][i]=state.patterns[state.drum][i]?0:1;selectTrack(2);}));
 $('#drums-mute').addEventListener('click',()=>{state.drumsMuted=!state.drumsMuted;$('#drums-mute').setAttribute('aria-pressed',state.drumsMuted);$('#drums-mute').textContent=state.drumsMuted?'ВЫКЛ':'ВКЛ';$('#drums-mute').setAttribute('aria-label',state.drumsMuted?'Включить барабаны':'Выключить барабаны');if(audio)audio.drums.gain.setTargetAtTime(state.drumsMuted?0:.56,audio.ctx.currentTime,.02);});
 $('#bpm').addEventListener('change',e=>{state.bpm=clamp(Number(e.target.value)||76,45,110);e.target.value=state.bpm;if(audio)audio.channels.forEach(c=>c.tempo(state.bpm));});
 $('#master').addEventListener('input',e=>{state.master=Number(e.target.value)/100;if(audio)audio.setMaster(state.master);$('#master-value').value=e.target.value;rangeFill(e.target);});
-function playbackUI(){document.body.classList.toggle('playing',state.running);$('#play').setAttribute('aria-pressed',String(state.running));$('#play').setAttribute('aria-label',state.running?'Остановить звучание':'Начать звучание');$('#play-label').textContent=state.running?'РАСТВОРИТЬ':'ОЖИВИТЬ';$('#status').innerHTML=`<i></i> ${state.running?'ПРИСУТСТВУЕТ':'ФОРМА СПИТ'}`;}
+function playbackUI(){if(!state.running){cursor=-1;mark();}document.body.classList.toggle('playing',state.running);$('#play').setAttribute('aria-pressed',String(state.running));$('#play').setAttribute('aria-label',state.running?'Остановить звучание':'Начать звучание');$('#play-label').textContent=state.running?'РАСТВОРИТЬ':'ОЖИВИТЬ';$('#status').innerHTML=`<i></i> ${state.running?'ПРИСУТСТВУЕТ':'ФОРМА СПИТ'}`;}
 async function togglePlayback(){
   if(state.pending)return;
   if(state.running){state.running=false;audio.stop();playbackUI();return;}
@@ -204,7 +239,7 @@ $('#guide-open').addEventListener('click',()=>$('#guide').showModal());$('#guide
 $('#guide').addEventListener('click',e=>{if(e.target===$('#guide')){const r=e.target.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)e.target.close();}});
 function syncMotion(){$('#motion').setAttribute('aria-pressed',String(state.moving));$('#motion').textContent=`ДВИЖЕНИЕ ${state.moving?'ВКЛ':'ВЫКЛ'}`;}
 $('#motion').addEventListener('click',()=>{state.moving=!state.moving;syncMotion();});
-syncVoice();syncDrums();syncMotion();rangeFill($('#master'));playbackUI();
+
 
 // Procedural particle sculpture. No image, model downloads or framework required.
 class Sculpture {
@@ -218,13 +253,14 @@ class Sculpture {
     canvas.addEventListener('webglcontextrestored',()=>{this.lost=false;this.setupGL();this.resize();});
     canvas.addEventListener('pointerdown',e=>{const r=canvas.getBoundingClientRect();this.touch.x=(e.clientX-r.left)/r.width*2-1;this.touch.y=1-(e.clientY-r.top)/r.height*2;this.touch.target=1;const v=state.voices[state.selected];this.drag={x:e.clientX,y:e.clientY,tone:v.tone,density:v.density};canvas.setPointerCapture(e.pointerId);$('#gesture-hint').textContent='вправо — ярче · вверх — плотнее';this.perform(e.clientX);});
     canvas.addEventListener('pointermove',e=>{if(!this.drag)return;const d=this.drag,v=state.voices[state.selected];v.tone=clamp(d.tone+(e.clientX-d.x)/this.width);v.density=clamp(d.density+(d.y-e.clientY)/this.height);if(audio)audio.update(state.selected);syncVoice();this.perform(e.clientX);});
-    const release=()=>{this.touch.target=0;this.drag=null;$('#gesture-hint').textContent='потяни: вправо — ярче, вверх — плотнее';};canvas.addEventListener('pointerup',release);canvas.addEventListener('pointercancel',release);
+    const release=()=>{this.touch.target=0;this.drag=null;$('#gesture-hint').textContent=state.track===2?'тяни точку вверх — сильнее':'тяни точку вверх — выше · удерживай — длиннее';};canvas.addEventListener('pointerup',release);canvas.addEventListener('pointercancel',release);
     canvas.addEventListener('keydown',e=>{if(['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)){e.preventDefault();const key=['ArrowLeft','ArrowRight'].includes(e.key)?'tone':'density';updateVoice(key,clamp(state.voices[state.selected][key]+(['ArrowRight','ArrowUp'].includes(e.key)?.025:-.025)));}else if(e.code==='Space'){e.preventDefault();if(!e.repeat)togglePlayback();}});
     requestAnimationFrame(t=>this.frame(t));
   }
   perform(clientX){
     if(!audio||!state.running||audio.ctx.currentTime-(this.lastNote??-1)<.22)return;
-    this.lastNote=audio.ctx.currentTime;const rect=this.canvas.getBoundingClientRect();const index=Math.floor(clamp((clientX-rect.left)/rect.width)*4.99),scale=[0,3,7,10,14];
+    this.lastNote=audio.ctx.currentTime;
+    if(state.track===2){audio.hit(state.drum,this.lastNote+.008);return;}const rect=this.canvas.getBoundingClientRect();const index=Math.floor(clamp((clientX-rect.left)/rect.width)*4.99),scale=[0,3,7,10,14];
     if(state.selected===0)audio.bass(38+scale[index],audio.ctx.currentTime+.008,.65);else audio.trace(62+scale[index],audio.ctx.currentTime+.008,2.1,.9);
   }
   setupFallback(){
@@ -263,7 +299,7 @@ void main(){
  float scatter=pow(aSeed.z,16.)*(.04+config.z*.10);
  p+=normalize(p)*scatter;
  p*=mix(.78,1.08,layer)*(1.+breathe+uEnergy*.12);
- float tilt=-.83;float ct=cos(tilt),st=sin(tilt);
+ float tilt=-.83+uSelected*.48; p.x*=1.+uSelected*.16;p.y*=1.-uSelected*.18;float ct=cos(tilt),st=sin(tilt);
  p.xy=mat2(ct,-st,st,ct)*p.xy;
  float turn=sin(uTime*.09)*.30+.36;float c=cos(turn),s=sin(turn);
  p.xz=mat2(c,-s,s,c)*p.xz;
@@ -299,7 +335,7 @@ void main(){
     this.touch.amount+=(this.touch.target-this.touch.amount)*gestureEase;
     this.visualVoices.forEach((v,i)=>{const target=state.voices[i];for(const key of ['tone','density','fog','warmth','motion','echo'])v[key]+=(target[key]-v[key])*ease;v.presence+=((target.muted?0:target.level)-v.presence)*ease;v.waveNumber+=(['sine','triangle','sawtooth','square'].indexOf(target.wave)-v.waveNumber)*ease;});
     this.energy+=( (state.running&&audio?audio.meter():0)-this.energy)*.12;
-    if(audio&&state.running){let current;while(audio.queue.length&&audio.queue[0].time<=audio.ctx.currentTime)current=audio.queue.shift();if(current){$$('.step').forEach((el,i)=>el.classList.toggle('current',i===current.step));$('#step-counter').textContent=`${String(current.step+1).padStart(2,'0')} / 16`;}}
+    if(audio&&state.running){let current;while(audio.queue.length&&audio.queue[0].time<=audio.ctx.currentTime)current=audio.queue.shift();if(current){cursor=current.absolute;mark();$$('.step').forEach((el,i)=>el.classList.toggle('current',i===current.step));$('#step-counter').textContent=`${String(current.step+1).padStart(2,'0')} / 16`;}}
     else if(!state.running&&$('.step.current'))$$('.step').forEach(el=>el.classList.remove('current'));
     if(!this.gl){this.renderFallback();return;}if(this.lost)return;
     const gl=this.gl,u=this.uniforms;gl.clear(gl.COLOR_BUFFER_BIT);gl.useProgram(this.program);
@@ -307,4 +343,110 @@ void main(){
     this.visualVoices.forEach((v,i)=>{gl.uniform4f(u[`uVoice${i}`],v.tone,v.density,v.fog,v.presence);gl.uniform4f(u[`uFx${i}`],v.warmth,v.motion,v.echo,0);gl.uniform1f(u[`uWave${i}`],v.waveNumber);});gl.drawArrays(gl.POINTS,0,this.count);
   }
 }
+let cursor=-1,noticeTimer;
+const dots=Array.from({length:16},(_,i)=>{
+  const b=document.createElement('button');
+  $('#orbit').append(b);
+  let hold,drag;
+  const toggle=()=>{
+    if(state.track===2){const r=state.patterns[state.drum];r[i]=r[i]?0:1;syncDrums();}
+    else {const n=state.lines[state.track].notes[i];n.on=!n.on;}
+    paint();
+  };
+  const adjust=(delta,length=false)=>{
+    if(state.track===2){
+      const r=state.patterns[state.drum];r[i]=clamp((r[i]||.6)+delta*.1,.1,1.3);syncDrums();
+    }else{
+      const n=state.lines[state.track].notes[i];n.on=true;
+      if(length)n.gate=clamp(n.gate+delta,2,20);
+      else n.pitch=clamp(n.pitch+delta,-4,10);
+    }
+    paint();$('#feedback').textContent=b.title;
+  };
+  b.onpointerdown=e=>{
+    if(e.button!==0)return;
+    b.setPointerCapture(e.pointerId);drag={y:e.clientY,moved:false};
+    if(state.track!==2)hold=setInterval(()=>{
+      drag.moved=true;adjust(state.lines[state.track].notes[i].gate>=20?-18:1,true);
+    },370);
+  };
+  b.onpointermove=e=>{
+    if(!drag)return;
+    const dy=Math.trunc((drag.y-e.clientY)/12);
+    if(dy){clearInterval(hold);drag.moved=true;drag.y-=dy*12;adjust(dy);}
+  };
+  b.onpointerup=()=>{if(drag&&!drag.moved)toggle();b.onpointercancel();};
+  b.onpointercancel=b.onlostpointercapture=()=>{clearInterval(hold);drag=null;$('#feedback').textContent='';};
+  b.onclick=e=>{if(e.detail===0)toggle();};
+  b.onkeydown=e=>{
+    if(!e.key.startsWith('Arrow'))return;
+    e.preventDefault();adjust(['ArrowRight','ArrowUp'].includes(e.key)?1:-1,['ArrowRight','ArrowLeft'].includes(e.key));
+  };
+  b.onblur=()=>$('#feedback').textContent='';
+  return b;
+});
+function mark(){
+  const l=state.lines[state.track];
+  const index=cursor<0?-1:l?position(l,cursor):cursor%16;
+  dots.forEach((b,i)=>b.classList.toggle('now',index===i));
+}
+function paint(){
+  const l=state.lines[state.track],len=l?.length||16;
+  dots.forEach((b,i)=>{
+    b.hidden=i>=len;if(b.hidden)return;
+    const n=l?.notes[i],hit=state.patterns[state.drum][i],on=n?n.on:!!hit;
+    const a=2*Math.PI*i/len, r=1+.065*Math.sin(3*a+state.track)+
+      (on?(n?n.pitch*.011:hit*.05):0);
+    b.style.left=(50+42*r*Math.sin(a))+'%';
+    b.style.top=(50-40*r*Math.cos(a)+(state.track===1?9:-6)*Math.sin(a))+'%';
+    b.style.setProperty('--diameter',(on?9+(n?n.gate*.42:hit*6):8)+'px');
+    b.setAttribute('aria-pressed',on);
+    b.title='Шаг '+(i+1)+' · '+(!on?'пауза':n?(i===0&&state.track?'аккорд · ':'')+'ступень '+(n.pitch>0?'+':'')+n.pitch+' · '+n.gate+'/16':Math.round(hit*100)+'%');
+    b.setAttribute('aria-label',b.title);
+  });
+  mark();
+}
+function selectTrack(t){
+  state.track=t;if(t<2)state.selected=t;
+  document.body.dataset.layer=t;
+  syncVoice();syncDrums();paint();
+  $$('[data-track]').forEach((b,i)=>b.setAttribute('aria-pressed',i===t));
+  $('#settings').replaceChildren();
+  const l=state.lines[t];
+  const option=(label,key,values,format=String)=>{
+    const b=document.createElement('button'),obj=l||state;
+    const show=()=>b.textContent=label+' '+format(obj[key]);
+    b.onclick=e=>{obj[key]=values[(values.indexOf(obj[key])+(e.shiftKey?-1:1)+values.length)%values.length];show();paint();};
+    show();$('#settings').append(b);
+  };
+  if(l){
+    option('Цикл','length',Array.from({length:13},(_,i)=>16-i));
+    option('Окт.','octave',[0,1,-1]);option('Шанс','chance',[100,85,65,40,20],x=>x+'%');
+    option('Ход','direction',[1,-1],x=>x===1?'→':'←');
+  }else{
+    for(const el of $$('[data-drum]')){
+      const b=el.cloneNode(true);b.onclick=()=>el.click();$('#settings').append(b);
+    }
+    option('Свинг','swing',[7,14,22,0],x=>x+'%');
+  }
+  $('#gesture-hint').textContent=l?'тяни точку вверх — выше · удерживай — длиннее':'тяни точку вверх — сильнее';
+}
+$$('[data-track]').forEach((b,i)=>b.onclick=()=>selectTrack(i));
+function notice(msg){clearTimeout(noticeTimer);$('#saved').textContent=msg;noticeTimer=setTimeout(()=>$('#saved').textContent='',2500);}
+$('#decay').oninput=e=>{state.decay=+e.target.value;$('#decay-v').value=state.decay+'%';rangeFill(e.target);};
+$('#save').onclick=()=>{try{localStorage.setItem('lacuna-2',snapshot());notice('Снимок сохранён');}catch{notice('Нет доступа к памяти');}};
+function restore(raw){
+  if(!raw)return notice('Сначала запомни партию');
+  Object.assign(state,JSON.parse(raw),{decay:0});
+  $('#decay').value=0;$('#decay').dispatchEvent(new Event('input'));
+  $('#master').value=state.master*100;$('#master').dispatchEvent(new Event('input'));
+  $('#bpm').value=state.bpm;$('#bpm').dispatchEvent(new Event('change'));
+  state.drumsMuted=!state.drumsMuted;$('#drums-mute').click();
+  if(audio){audio.update(0);audio.update(1);if(state.running){audio.stop();audio.start();}}
+  selectTrack(0);notice(raw===original?'Исходный рисунок':'Снимок восстановлен');
+}
+$('#load').onclick=()=>{try{restore(localStorage.getItem('lacuna-2'));}catch{notice('Снимок недоступен');}};
+$('#reset').onclick=()=>restore(original);
+selectTrack(0);syncMotion();rangeFill($('#master'));rangeFill($('#decay'));playbackUI();
+
 const sculpture=new Sculpture($('#field'));
